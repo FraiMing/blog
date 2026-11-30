@@ -1,7 +1,7 @@
 ---
 title: Agent Provider 外部记忆模块学习复盘
 published: 2026-11-20
-description: 'Provider Mem0 外部记忆模块学习复盘'
+description: 'Provider 外部记忆模块学习复盘'
 image: ''
 tags: [Provider, memory]
 category: 'provider'
@@ -9,7 +9,9 @@ draft: false
 lang: ''
 ---
 
-## 一、先看时序
+**事先说明**：这篇文章主要讲解的是 Agent 如何利用 Manager 接入、利用外部记忆模块，并不讲解外部记忆模块（如 mem0）的具体实现与设计。有机会可以写篇文档总结一下 cwc
+
+# 一、先看时序
 
 我们先来了解整个模块的时间轴：知道记忆模块在什么时刻、以什么形式介入对话，再看具体实现
 
@@ -35,9 +37,9 @@ lang: ''
 
 **粘合剂是 `on_memory_write`**：MEMORY.md 写入落盘后，Manager 顺手通知外部 provider 镜像一份，MEMORY.md 写入但 session 内不更新的缺口被补上。
 
-## 二、契约与编排：MemoryProvider 与 MemoryManager
+# 二、契约与编排：MemoryProvider 与 MemoryManager
 
-### 功能定位
+## 功能定位
 
 MemoryProvider 与 MemoryManager 是外部 provider 与 agent runtime 之间的接口。
 
@@ -46,7 +48,7 @@ MemoryProvider 与 MemoryManager 是外部 provider 与 agent runtime 之间的�
 
 > 我们先来看 MemoryProvider
 
-### MemoryProvider
+## MemoryProvider
 
 以传统设计为例，MemoryProvider 的核心实现有以下几个部分：
 
@@ -78,7 +80,7 @@ MemoryProvider 与 MemoryManager 是外部 provider 与 agent runtime 之间的�
 - `is_available` **不发网络请求**，只查配置和依赖。它在 agent 初始化时被调用，返回 `False` 就整条链路不挂载——一旦这里抖动，会出现“某个 session 莫名没记忆”且极难复现的故障。
 - `initialize` 拿到 `agent_context`，`cron` / `subagent` / `flush` **必须跳过写入**。原话：*cron system prompts would corrupt user representations*——定时任务的系统提示会被 `infer=True` 的抽取器当成“用户说过的话”写进画像。
 
-### MemoryManager
+## MemoryManager
 
 它的工作 90% 是转手：
 
@@ -93,7 +95,7 @@ MemoryProvider 与 MemoryManager 是外部 provider 与 agent runtime 之间的�
 
 剩下 10% 是转手时顺手：限流、后台化、包装、兜底。
 
-#### 核心实现
+### 核心实现
 
 1. **外部只能有一个**（`add_provider`）。理由是 *prevent tool schema bloat and conflicting memory backends*，拆成三条：schema 膨胀（每份 schema 都进每次请求的 `tools[]`）、后端打架（两套记忆互相矛盾，模型无法裁决）、路由歧义（同名工具只能留一个）。这是产品决策，不是实现偷懒。
 2. **扇出必须互相隔离**。`prefetch_all` / `sync_all` 都是 `for provider: try ... except`，且用 `logger.debug` 而非 `error`——外部记忆失败非致命，记忆是增强不是依赖。
@@ -101,7 +103,7 @@ MemoryProvider 与 MemoryManager 是外部 provider 与 agent runtime 之间的�
 
    **用户看到回复 ≠ turn 结束。**
 
-#### 注册期的坑
+### 注册期的坑
 
 - **`normalize_tool_schema` 必须幂等**
 
@@ -109,7 +111,7 @@ MemoryProvider 与 MemoryManager 是外部 provider 与 agent runtime 之间的�
 
   一个坏 schema 废掉整个 toolset，每一轮都挂——说明工具 schema 是“全请求级”失败点，不是“单工具级”。
 
-#### 安全围栏：两个方向、三道关
+### 安全围栏：两个方向、三道关
 
 - **进入方向**
 
@@ -125,7 +127,7 @@ MemoryProvider 与 MemoryManager 是外部 provider 与 agent runtime 之间的�
 
   取舍明确：**宁可漏剥一个内联的，也不能吃掉正常回答。**
 
-#### 漏洞与优化
+### 漏洞与优化
 
 - **单 worker + 单外部导致吞吐上限**
 
@@ -139,13 +141,13 @@ MemoryProvider 与 MemoryManager 是外部 provider 与 agent runtime 之间的�
 
   → 不要把它当安全边界；真需要硬隔离时用结构化消息（独立 role 或 tool result），并对注入内容做分级
 
-## 三、prefetch 取
+# 三、prefetch 取
 
 在 turn 的准备阶段收尾时，把本轮要用的记忆取出来、放进 `TurnContext` 这个“上下文袋”，然后交给对话循环。
 
 **它只负责取，不负责注入。** 取与注入是两个分离的步骤——这是全站最重要的一件事，也是很多人画错数据流的地方。
 
-### 核心实现
+## 核心实现
 
 ```python
 if 有记忆管理器:
@@ -171,7 +173,7 @@ if 有记忆管理器:
 
 一个反直觉点：`prefetch_all` 在整个 turn 里**只调用一次**。一个 turn 内模型可能往返十次，但召回只做一次。理由是 token 成本、注入位置混乱、以及同轮两次召回结果漂移反而制造矛盾。代价是中途换话题会过时，交给工具兜底（模型可自己调 `mem0_search`）。
 
-### 漏洞与优化
+## 漏洞与优化
 
 - **`on_turn_start` 起的后台检索与 `prefetch` 之间没有同步机制**
 
@@ -179,13 +181,13 @@ if 有记忆管理器:
 
   → 让 `on_turn_start` 返回 future，`prefetch` 带超时地等它
 
-## 四、注入：消息末尾
+# 四、注入：消息末尾
 
 把第三节取到的记忆真正放进“发给 API 的消息”。位置是**当前轮那一条 user 消息的末尾**，加在副本上。
 
 有效逻辑不长，但它是整个模块最重要的论证所在：**动态内容一律进 user，绝不进 system prompt。**
 
-### 核心实现
+## 核心实现
 
 ```python
 if idx == current_turn_user_idx and msg["role"] == "user":
@@ -203,7 +205,7 @@ if idx == current_turn_user_idx and msg["role"] == "user":
 - **两个来源都进 user**：记忆围栏 + 插件的 `pre_llm_call` 上下文。理由同一个：改 SP 就破 cache。所以“动态内容进 user”不是记忆专用规则，是全局不变量。
 - **SP 一个字节都不动**。源码注释原话是 *replayed verbatim*——不是“内容一样”，是逐字节相同。这也是站 0 那句“连时间戳都只写日期”的来源。
 
-### 漏洞与优化
+## 漏洞与优化
 
 - **多模态静默失败**
 
@@ -219,9 +221,9 @@ if idx == current_turn_user_idx and msg["role"] == "user":
 
   → 注入时记得打 trace
 
-## 五、sync 与 queue_prefetch：存储与预热
+# 五、sync 与 queue_prefetch：存储与预热
 
-### 核心实现
+## 核心实现
 
 调用点两件事，顺序固定：
 
@@ -259,7 +261,7 @@ except Exception:
 | `sync_all` 跳过       | **过去**：这对问答是否构成完整真相        | 半截输出不是真相，写进去会污染未来召回                       |
 | `queue_prefetch` 跳过 | **未来**：这个 query 还能否代表用户下一步 | 用户被打断后几乎必然重说同一件事，用失败那次的 query 预热不现实 |
 
-## 附：六个高频追问（预备）
+# 附：六个高频追问（预备）
 
 | 追问                       | 回答骨架                                                     |
 | -------------------------- | ------------------------------------------------------------ |
@@ -270,7 +272,7 @@ except Exception:
 | 怎么评估召回质量？         | 离线用“历史对话 → 人工标注该轮应召回的记忆”算 recall@k；在线看三个代理指标：用户重复纠正率、工具 `mem0_search` 的二次调用率、注入内容的实际引用率 |
 | 什么场景不该用这套？       | 单次任务型 agent（无跨会话）、强合规场景（记忆不可删除即违规）、对话极短且信息密度低、以及延迟敏感到 100ms 都不能等的场景 |
 
-## 尾声
+# 尾声
 
 这篇文章主要是讲讲对于 agent 的外部记忆 provider 部分学习到的工作逻辑以及实现核心。
 
